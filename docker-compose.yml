@@ -1,0 +1,43 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: habodoner-db
+    environment:
+      POSTGRES_DB: habodoner
+      POSTGRES_USER: habodoner
+      POSTGRES_PASSWORD: habodoner
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U habodoner -d habodoner"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  api:
+    build:
+      context: ./backend
+    container_name: habodoner-api
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://habodoner:habodoner@db:5432/habodoner
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?Set a unique ADMIN_API_KEY in .env}
+      ADMIN_OTP_SECRET: ${ADMIN_OTP_SECRET:?Set a private Base32 ADMIN_OTP_SECRET in .env}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      LEGAL_CONTENT_CONFIRMED: ${LEGAL_CONTENT_CONFIRMED:-false}
+      MOLLIE_API_KEY: ${MOLLIE_API_KEY:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+volumes:
+  postgres_data:
