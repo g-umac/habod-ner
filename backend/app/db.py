@@ -55,6 +55,11 @@ def _add_legacy_columns(connection) -> None:
             "additives": "VARCHAR(500)",
             "selected_options": "JSON NOT NULL DEFAULT '[]'",
         },
+        "option_choices": {
+            "is_active": "BOOLEAN NOT NULL DEFAULT 1",
+            "sort_order": "INTEGER NOT NULL DEFAULT 0",
+            "allergens": "VARCHAR(500)",
+        },
     }
 
     for table_name, columns in migrations.items():

@@ -91,9 +91,19 @@ secret outside a local development environment.
   allergen/additive field is not treated as a verified "none" value. Use an
   explicit, verified value (for example, "Keine") only after checking the
   product.
-- Pizza products offer a shared optional `Extra-Zutaten` group. Each selected
-  extra currently adds €0.50; review the available toppings and price in the
-  admin area before accepting live orders.
+- Sauces are option groups, not menu categories. The reusable `Sauce nach
+  Wahl` group is bound to Drehspieß, Lahmacun, Salate and Falafel; pizza sauce
+  remains attached to the relevant pizza products. Extras use four separate
+  category groups (`Pizza Extras`, `Pasta Extras`, `Lahmacun Extras` and
+  `Döner Extras`), so their prices can differ by category. Products can exclude
+  a category group without copying it or changing other products.
+- Extra ingredients, sauce names, prices and allergens are not assumed to be
+  confirmed restaurant data. New extra groups are drafts with an inactive
+  placeholder; the owner must enter and verify each choice, its price and
+  allergen information in `/admin` before releasing the group. The admin can
+  add, edit, disable, delete and reorder choices inline. Changes affect future
+  orders; each placed order stores a name/price/allergen snapshot so later menu
+  edits do not rewrite order history or receipts.
 - Each product's VAT rate must be confirmed with the tax adviser. The app does
   not choose a German food/beverage tax rate on the business's behalf.
 

@@ -29,6 +29,21 @@ product_option_groups = Table(
     Column("option_group_id", ForeignKey("option_groups.id"), primary_key=True),
 )
 
+category_option_groups = Table(
+    "category_option_groups",
+    Base.metadata,
+    Column("category_id", ForeignKey("categories.id"), primary_key=True),
+    Column("option_group_id", ForeignKey("option_groups.id"), primary_key=True),
+)
+
+product_option_exclusions = Table(
+    "product_option_exclusions",
+    Base.metadata,
+    Column("product_id", ForeignKey("products.id"), primary_key=True),
+    Column("option_group_id", ForeignKey("option_groups.id"), primary_key=True),
+    Column("excluded", Boolean, default=True, nullable=False),
+)
+
 
 class Category(Base):
     __tablename__ = "categories"
@@ -41,6 +56,13 @@ class Category(Base):
     )
 
     products: Mapped[list["Product"]] = relationship(back_populates="category")
+    option_groups: Mapped[list["OptionGroup"]] = relationship(
+        secondary=category_option_groups, back_populates="categories"
+    )
+
+    @property
+    def option_group_ids(self) -> list[int]:
+        return [group.id for group in self.option_groups]
 
 
 class Product(Base):
@@ -69,6 +91,13 @@ class Product(Base):
     option_groups: Mapped[list["OptionGroup"]] = relationship(
         secondary=product_option_groups, back_populates="products"
     )
+    excluded_option_groups: Mapped[list["OptionGroup"]] = relationship(
+        secondary=product_option_exclusions, back_populates="excluded_products"
+    )
+
+    @property
+    def excluded_option_group_ids(self) -> list[int]:
+        return [group.id for group in self.excluded_option_groups]
 
 
 class Order(Base):
@@ -115,6 +144,24 @@ class OrderItem(Base):
 
     order: Mapped[Order] = relationship(back_populates="items")
     product: Mapped[Product] = relationship(back_populates="order_items")
+    option_snapshots: Mapped[list["OrderItemOption"]] = relationship(
+        back_populates="order_item", cascade="all, delete-orphan"
+    )
+
+
+class OrderItemOption(Base):
+    __tablename__ = "order_item_options"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    order_item_id: Mapped[int] = mapped_column(
+        ForeignKey("order_items.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    group_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    price_delta: Mapped[float] = mapped_column(Numeric(8, 2), nullable=False)
+    allergens: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    order_item: Mapped[OrderItem] = relationship(back_populates="option_snapshots")
 
 
 class OptionGroup(Base):
@@ -129,9 +176,19 @@ class OptionGroup(Base):
     products: Mapped[list[Product]] = relationship(
         secondary=product_option_groups, back_populates="option_groups"
     )
+    categories: Mapped[list[Category]] = relationship(
+        secondary=category_option_groups, back_populates="option_groups"
+    )
+    excluded_products: Mapped[list[Product]] = relationship(
+        secondary=product_option_exclusions, back_populates="excluded_option_groups"
+    )
     choices: Mapped[list["OptionChoice"]] = relationship(
         back_populates="group", cascade="all, delete-orphan"
     )
+
+    @property
+    def category_ids(self) -> list[int]:
+        return [category.id for category in self.categories]
 
 
 class OptionChoice(Base):
@@ -141,6 +198,9 @@ class OptionChoice(Base):
     group_id: Mapped[int] = mapped_column(ForeignKey("option_groups.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     price_delta: Mapped[float] = mapped_column(Numeric(8, 2), default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    allergens: Mapped[str | None] = mapped_column(String(500), nullable=True)
     group: Mapped[OptionGroup] = relationship(back_populates="choices")
 
 

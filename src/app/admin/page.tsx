@@ -4,7 +4,14 @@ import { ArrowLeft, BellRing, Printer, RefreshCw } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Choice = { id: number; name: string; price_delta: number };
+type Choice = {
+  id: number;
+  name: string;
+  price_delta: number;
+  is_active: boolean;
+  sort_order: number;
+  allergens: string | null;
+};
 type OptionGroup = {
   id: number;
   name: string;
@@ -12,6 +19,7 @@ type OptionGroup = {
   is_sample: boolean;
   min_selections: number;
   max_selections: number;
+  category_ids: number[];
   choices: Choice[];
 };
 type Category = { id: number; name: string; slug: string };
@@ -31,6 +39,7 @@ type Product = {
   additives: string | null;
   deposit_amount: number;
   option_groups: OptionGroup[];
+  excluded_option_group_ids: number[];
 };
 type OrderItem = {
   product_id: number;
@@ -42,7 +51,7 @@ type OrderItem = {
   vat_rate: number | null;
   allergens: string | null;
   additives: string | null;
-  selected_options: { group: string; name: string; price_delta: number }[];
+  selected_options: { group: string; name: string; price_delta: number; allergens?: string | null }[];
 };
 type Order = {
   id: number;
@@ -89,9 +98,23 @@ const emptyProduct = {
   additives: "",
   deposit_amount: "0",
   option_group_ids: [] as number[],
+  excluded_option_group_ids: [] as number[],
 };
 const money = (value: number) =>
   new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" }).format(value);
+
+const formatOrderStatus = (status: Order["status"]) => {
+  if (status === "awaiting_payment") return "Zahlung ausstehend";
+  if (status === "pending") return "Neu";
+  if (status === "accepted") return "Angenommen";
+  if (status === "rejected") return "Abgelehnt";
+  if (status === "preparing") return "In Zubereitung";
+  if (status === "ready") return "Fertig";
+  if (status === "completed") return "Abgeschlossen";
+  return status;
+};
+
+const orderStatusClass = (status: Order["status"]) => `status-${status.replace(/_/g, "-")}`;
 
 export default function AdminPage() {
   const [adminKey, setAdminKey] = useState("");
@@ -122,7 +145,12 @@ export default function AdminPage() {
     min: "0",
     max: "1",
     choices: "Knoblauch|0\nKräuter|0\nScharf|0",
+    category_ids: [] as number[],
   });
+  const [choiceEdits, setChoiceEdits] = useState<Record<number, Partial<Choice>>>({});
+  const [newChoiceForms, setNewChoiceForms] = useState<
+    Record<number, { name: string; price_delta: string; allergens: string }>
+  >({});
   const [zoneForm, setZoneForm] = useState({ postal_code: "", minimum_order: "", delivery_fee: "" });
   const [holidayForm, setHolidayForm] = useState({ closed_on: "", note: "" });
   const [printingOrder, setPrintingOrder] = useState<Order | null>(null);
@@ -209,7 +237,7 @@ export default function AdminPage() {
     const previous = seenOrderIds.current;
     if (previous) {
       const newPending = latest.some(
-        (order) => !previous.has(order.id) && order.status === "pending",
+        (order) => !previous.has(order.id) && (order.status === "pending" || order.status === "awaiting_payment"),
       );
       if (newPending && soundEnabled && audioContext.current) {
         const context = audioContext.current;
@@ -308,6 +336,11 @@ export default function AdminPage() {
     if (additives === null) return;
     const deposit = window.prompt("Pfand in EUR", String(product.deposit_amount));
     if (deposit === null) return;
+    const excludedGroups = window.prompt(
+      `Optionsgruppen für dieses Produkt ausblenden (IDs, kommasepariert):\n${product.option_groups.map((group) => `${group.id}: ${group.name}`).join("\n")}`,
+      product.excluded_option_group_ids.join(","),
+    );
+    if (excludedGroups === null) return;
     await runAction(async () => {
       await api(`/api/admin/products/${product.id}`, {
         method: "PATCH",
@@ -319,6 +352,11 @@ export default function AdminPage() {
           allergens: allergens.trim() || null,
           additives: additives.trim() || null,
           deposit_amount: Number(deposit.replace(",", ".")),
+          excluded_option_group_ids: excludedGroups
+            .split(",")
+            .map((value) => value.trim())
+            .filter(Boolean)
+            .map(Number),
         }),
       });
       setProducts(await api<Product[]>("/api/admin/products"));
@@ -327,14 +365,22 @@ export default function AdminPage() {
 
   async function editOptionGroup(group: OptionGroup) {
     if (group.is_sample && !window.confirm("Optionsgruppe und Preise fachlich prüfen, bevor du sie für Bestellungen freigibst. Jetzt freigeben?")) return;
+    const isRequired = window.confirm(
+      "Soll für die Gruppe eine Auswahl verpflichtend sein? OK = Pflicht, Abbrechen = optional.",
+    );
     const name = window.prompt("Name der Optionsgruppe", group.name);
     if (name === null) return;
     const minimum = window.prompt("Mindestauswahl", String(group.min_selections));
     if (minimum === null) return;
     const maximum = window.prompt("Maximalauswahl", String(group.max_selections));
     if (maximum === null) return;
+    const categoryIds = window.prompt(
+      `Kategorie-IDs, kommasepariert (leer = keine Kategoriebindung):\n${categories.map((category) => `${category.id}: ${category.name}`).join("\n")}`,
+      group.category_ids.join(","),
+    );
+    if (categoryIds === null) return;
     const choices = window.prompt(
-      "Optionen als Name|Extra-Preis in EUR, eine pro Zeile (z. B. Salami|0,50)",
+      "Optionen als Name|Extra-Preis in EUR|Allergene, eine pro Zeile. Vor Live-Freigabe fachlich prüfen.",
       group.choices.map((choice) => `${choice.name}|${choice.price_delta}`).join("\n"),
     );
     if (choices === null) return;
@@ -343,24 +389,120 @@ export default function AdminPage() {
       .map((line) => line.trim())
       .filter(Boolean)
       .map((line) => {
-        const [choiceName, price = "0"] = line.split("|");
-        return { name: choiceName.trim(), price_delta: Number(price.replace(",", ".")) };
+        const [choiceName, price = "0", allergens = ""] = line.split("|");
+        const existing = group.choices.find((choice) => choice.name === choiceName.trim());
+        return {
+          name: choiceName.trim(),
+          price_delta: Number(price.replace(",", ".")),
+          allergens: allergens.trim() || existing?.allergens || null,
+          is_active: existing?.is_active ?? true,
+          sort_order: existing?.sort_order ?? 0,
+        };
       });
     await runAction(async () => {
       await api(`/api/admin/option-groups/${group.id}`, {
         method: "PUT",
         body: JSON.stringify({
           name,
-          is_required: group.is_required,
+          is_required: isRequired,
           is_sample: false,
           min_selections: Number(minimum),
           max_selections: Number(maximum),
+          category_ids: categoryIds
+            .split(",")
+            .map((value) => value.trim())
+            .filter(Boolean)
+            .map(Number),
           choices: parsedChoices,
         }),
       });
       setGroups(await api<OptionGroup[]>("/api/option-groups"));
       setProducts(await api<Product[]>("/api/admin/products"));
     }, "Optionsgruppe aktualisiert.");
+  }
+
+  function editChoice(choice: Choice, patch: Partial<Choice>) {
+    setChoiceEdits((current) => ({
+      ...current,
+      [choice.id]: { ...current[choice.id], ...patch },
+    }));
+  }
+
+  async function saveChoice(choice: Choice) {
+    const updated = { ...choice, ...choiceEdits[choice.id] };
+    await runAction(async () => {
+      await api(`/api/admin/option-choices/${choice.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: updated.name,
+          price_delta: Number(updated.price_delta),
+          is_active: updated.is_active,
+          sort_order: Number(updated.sort_order),
+          allergens: updated.allergens?.trim() || null,
+        }),
+      });
+      setGroups(await api<OptionGroup[]>("/api/option-groups"));
+      setProducts(await api<Product[]>("/api/admin/products"));
+      setChoiceEdits((current) => {
+        const next = { ...current };
+        delete next[choice.id];
+        return next;
+      });
+    }, "Optionspreis und Angaben gespeichert.");
+  }
+
+  async function addChoice(group: OptionGroup) {
+    const form = newChoiceForms[group.id] ?? { name: "", price_delta: "", allergens: "" };
+    if (!form.name.trim()) return;
+    await runAction(async () => {
+      await api(`/api/admin/option-groups/${group.id}/choices`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: form.name.trim(),
+          price_delta: Number(form.price_delta.replace(",", ".")),
+          is_active: true,
+          sort_order: group.choices.length,
+          allergens: form.allergens.trim() || null,
+        }),
+      });
+      setGroups(await api<OptionGroup[]>("/api/option-groups"));
+      setProducts(await api<Product[]>("/api/admin/products"));
+      setNewChoiceForms((current) => ({
+        ...current,
+        [group.id]: { name: "", price_delta: "", allergens: "" },
+      }));
+    }, "Auswahlmöglichkeit hinzugefügt.");
+  }
+
+  async function deleteChoice(choice: Choice) {
+    if (!window.confirm(`„${choice.name}“ wirklich löschen? Historische Bestellungen bleiben unverändert.`)) return;
+    await runAction(async () => {
+      await api(`/api/admin/option-choices/${choice.id}`, { method: "DELETE" });
+      setGroups(await api<OptionGroup[]>("/api/option-groups"));
+      setProducts(await api<Product[]>("/api/admin/products"));
+    }, "Auswahlmöglichkeit gelöscht.");
+  }
+
+  async function moveChoice(group: OptionGroup, index: number, direction: -1 | 1) {
+    const orderedChoices = [...group.choices].sort((left, right) =>
+      left.sort_order - right.sort_order || left.id - right.id,
+    );
+    const nextIndex = index + direction;
+    if (nextIndex < 0 || nextIndex >= orderedChoices.length) return;
+    const current = orderedChoices[index];
+    const target = orderedChoices[nextIndex];
+    await runAction(async () => {
+      await api(`/api/admin/option-choices/${current.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ sort_order: nextIndex }),
+      });
+      await api(`/api/admin/option-choices/${target.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ sort_order: index }),
+      });
+      setGroups(await api<OptionGroup[]>("/api/option-groups"));
+      setProducts(await api<Product[]>("/api/admin/products"));
+    }, "Reihenfolge gespeichert.");
   }
 
   async function createProduct(event: React.FormEvent<HTMLFormElement>) {
@@ -383,6 +525,7 @@ export default function AdminPage() {
           additives: productForm.additives || null,
           deposit_amount: Number(productForm.deposit_amount || "0"),
           option_group_ids: productForm.option_group_ids,
+          excluded_option_group_ids: productForm.excluded_option_group_ids,
         }),
       });
       setProductForm({ ...emptyProduct, category_id: String(categories[0]?.id ?? "") });
@@ -397,8 +540,12 @@ export default function AdminPage() {
       .map((line) => line.trim())
       .filter(Boolean)
       .map((line) => {
-        const [name, price = "0"] = line.split("|");
-        return { name: name.trim(), price_delta: Number(price.replace(",", ".")) };
+        const [choiceName, choicePrice = "0", allergens = ""] = line.split("|");
+        return {
+          name: choiceName.trim(),
+          price_delta: Number(choicePrice.replace(",", ".")),
+          allergens: allergens.trim() || null,
+        };
       });
     await runAction(async () => {
       await api("/api/admin/option-groups", {
@@ -409,6 +556,7 @@ export default function AdminPage() {
           is_sample: groupForm.is_sample,
           min_selections: Number(groupForm.min),
           max_selections: Number(groupForm.max),
+          category_ids: groupForm.category_ids,
           choices,
         }),
       });
@@ -504,8 +652,19 @@ export default function AdminPage() {
     );
   }
 
-  const pendingCount = orders.filter((order) => order.status === "pending").length;
-  const missingComplianceData = products.filter((product) => product.is_sample || product.needs_review || product.option_groups.some((group) => group.is_sample) || product.vat_rate == null || !product.allergens || !product.additives).length;
+  const pendingCount = orders.filter(
+    (order) => order.status === "pending" || order.status === "awaiting_payment",
+  ).length;
+  const missingComplianceData = products.filter((product) =>
+    product.is_sample ||
+    product.needs_review ||
+    product.option_groups.some((group) =>
+      group.is_sample || group.choices.some((choice) => choice.is_active && !choice.allergens?.trim()),
+    ) ||
+    product.vat_rate == null ||
+    !product.allergens ||
+    !product.additives,
+  ).length;
 
   return (
     <main className="admin-page">
@@ -550,7 +709,7 @@ export default function AdminPage() {
         ) : (
           <div className="admin-order-list">
             {orders.map((order) => (
-              <article className={`admin-order-card ${order.status === "pending" ? "order-pending" : ""}`} key={order.id}>
+              <article className={`admin-order-card ${order.status === "pending" || order.status === "awaiting_payment" ? "order-pending" : ""}`} key={order.id}>
                 <div className="admin-order-head">
                   <div>
                     <span className="admin-order-number">BESTELLUNG #{order.id}</span>
@@ -560,7 +719,9 @@ export default function AdminPage() {
                   <div className="admin-order-total">
                     <strong>{money(order.total_price)}</strong>
                     <span>{order.payment_method === "cash" ? "Barzahlung" : order.payment_method === "paypal" ? "PayPal" : "Karte"} · {order.payment_status}</span>
-                    <span className={`admin-order-status status-${order.status}`}>{order.status}</span>
+                    <span className={`admin-order-status ${orderStatusClass(order.status)}`}>
+                      {formatOrderStatus(order.status)}
+                    </span>
                   </div>
                 </div>
                 <div className="admin-order-body">
@@ -571,7 +732,7 @@ export default function AdminPage() {
                       {order.items.map((item, index) => (
                         <li key={`${order.id}-${index}`}>
                           {item.quantity} × Nr. {item.product_number ?? "—"} · {item.product_name ?? `Produkt ${item.product_id}`}
-                          {item.selected_options?.length > 0 && <small> ({item.selected_options.map((option) => option.name).join(", ")})</small>}
+                          {item.selected_options?.length > 0 && <small> ({item.selected_options.map((option) => `${option.group}: ${option.name} (+${money(option.price_delta)})`).join(", ")})</small>}
                           <span>{money(item.unit_price * item.quantity)}</span>
                         </li>
                       ))}
@@ -580,7 +741,7 @@ export default function AdminPage() {
                     {order.prep_minutes && <p className="admin-fee">Zubereitungszeit: ca. {order.prep_minutes} Min.</p>}
                   </div>
                   <div className="admin-order-buttons">
-                    {order.status === "pending" && (
+                    {(order.status === "pending" || order.status === "awaiting_payment") && (
                       <>
                         <button className="admin-accept-button" type="button" onClick={() => changeOrder(order, "accepted")}>Annehmen & Zeit festlegen</button>
                         <button className="admin-reject-button" type="button" onClick={() => changeOrder(order, "rejected")}>Ablehnen</button>
@@ -608,13 +769,31 @@ export default function AdminPage() {
             <label>Nr. (Telefonbestellung)<input type="number" min="1" value={productForm.number} onChange={(event) => setProductForm({ ...productForm, number: event.target.value })} placeholder="z. B. 12" /></label>
             <label>Produktname<input required value={productForm.name} onChange={(event) => setProductForm({ ...productForm, name: event.target.value })} /></label>
             <label>Preis in €<input type="number" min="0" step="0.01" required value={productForm.price} onChange={(event) => setProductForm({ ...productForm, price: event.target.value })} /></label>
-            <label>Kategorie<select required value={productForm.category_id} onChange={(event) => setProductForm({ ...productForm, category_id: event.target.value })}><option value="">Kategorie wählen</option>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
+            <label>Kategorie<select required value={productForm.category_id} onChange={(event) => setProductForm({ ...productForm, category_id: event.target.value, excluded_option_group_ids: [] })}><option value="">Kategorie wählen</option>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
             <label className="admin-wide">Beschreibung<input value={productForm.description} onChange={(event) => setProductForm({ ...productForm, description: event.target.value })} /></label>
             <label>MwSt.-Satz (%)<input type="number" min="0" max="100" step="0.01" value={productForm.vat_rate} onChange={(event) => setProductForm({ ...productForm, vat_rate: event.target.value })} placeholder="Steuerberatung fragen" /></label>
             <label>Pfand (€)<input type="number" min="0" step="0.01" value={productForm.deposit_amount} onChange={(event) => setProductForm({ ...productForm, deposit_amount: event.target.value })} /></label>
             <label>Allergene<input value={productForm.allergens} onChange={(event) => setProductForm({ ...productForm, allergens: event.target.value })} placeholder="Z. B. Gluten, Milch (prüfen)" /></label>
             <label>Zusatzstoffe<input value={productForm.additives} onChange={(event) => setProductForm({ ...productForm, additives: event.target.value })} placeholder="Angaben gemäß Kennzeichnung" /></label>
-            <fieldset className="admin-checklist admin-wide"><legend>Wiederverwendbare Optionsgruppen</legend>{groups.map((group) => <label key={group.id}><input type="checkbox" checked={productForm.option_group_ids.includes(group.id)} onChange={(event) => setProductForm({ ...productForm, option_group_ids: event.target.checked ? [...productForm.option_group_ids, group.id] : productForm.option_group_ids.filter((id) => id !== group.id) })} />{group.name} · {group.choices.length} Auswahlmöglichkeiten</label>)}</fieldset>
+            <fieldset className="admin-checklist admin-wide">
+              <legend>Produktbezogene Optionsgruppen</legend>
+              {groups.filter((group) => group.category_ids.length === 0).map((group) => (
+                <label key={group.id}>
+                  <input type="checkbox" checked={productForm.option_group_ids.includes(group.id)} onChange={(event) => setProductForm({ ...productForm, option_group_ids: event.target.checked ? [...productForm.option_group_ids, group.id] : productForm.option_group_ids.filter((id) => id !== group.id) })} />
+                  {group.name} · {group.choices.length} Optionen
+                </label>
+              ))}
+            </fieldset>
+            <fieldset className="admin-checklist admin-wide">
+              <legend>Kategorieoptionen für dieses Produkt ausblenden</legend>
+              {groups.filter((group) => group.category_ids.includes(Number(productForm.category_id))).map((group) => (
+                <label key={group.id}>
+                  <input type="checkbox" checked={productForm.excluded_option_group_ids.includes(group.id)} onChange={(event) => setProductForm({ ...productForm, excluded_option_group_ids: event.target.checked ? [...productForm.excluded_option_group_ids, group.id] : productForm.excluded_option_group_ids.filter((id) => id !== group.id) })} />
+                  {group.name}
+                </label>
+              ))}
+              {!groups.some((group) => group.category_ids.includes(Number(productForm.category_id))) && <small>Für die gewählte Kategorie gibt es keine Kategorieoptionen.</small>}
+            </fieldset>
             <button className="admin-primary-button admin-wide" type="submit">Produkt speichern</button>
           </form>
           <div className="admin-product-list">
@@ -632,19 +811,64 @@ export default function AdminPage() {
         </section>
 
         <section className="admin-section">
-          <div className="admin-section-heading"><div><span className="admin-eyebrow">WIEDERVERWENDBAR</span><h2>Optionsgruppen</h2></div></div>
-          <p className="admin-help">Einmal anlegen und mehreren Produkten zuordnen. Preise jeder Auswahl sind frei änderbar. Format je Zeile: „Name|Extra-Preis in €“, zum Beispiel „Salami|0,50“.</p>
+          <div className="admin-section-heading"><div><span className="admin-eyebrow">KATEGORIE-EXTRAS & SOSSE</span><h2>Optionen verwalten</h2></div></div>
+          <p className="admin-help">Extras sind nach Kategorie getrennt und können je Kategorie eigene Preise haben. Preise, Zutaten und Allergene bitte mit dem Betrieb abgleichen. Solange eine Gruppe als Entwurf markiert ist, bleibt der Checkout gesperrt. Reihenfolge, Aktivstatus und Preise können direkt je Auswahl bearbeitet werden.</p>
           <form className="admin-form-grid" onSubmit={createGroup}>
-            <label className="admin-wide">Gruppenname<input required value={groupForm.name} onChange={(event) => setGroupForm({ ...groupForm, name: event.target.value })} placeholder="Sauce nach Wahl" /></label>
+            <label className="admin-wide">Gruppenname<input required value={groupForm.name} onChange={(event) => setGroupForm({ ...groupForm, name: event.target.value })} placeholder="Pizza Extras" /></label>
             <label>Mindest-Auswahl<input type="number" min="0" value={groupForm.min} onChange={(event) => setGroupForm({ ...groupForm, min: event.target.value })} /></label>
             <label>Maximal-Auswahl<input type="number" min="1" value={groupForm.max} onChange={(event) => setGroupForm({ ...groupForm, max: event.target.value })} /></label>
-            <label className="admin-wide">Auswahlmöglichkeiten und Extra-Preis je Auswahl (€)<textarea rows={5} required value={groupForm.choices} onChange={(event) => setGroupForm({ ...groupForm, choices: event.target.value })} /></label>
+            <label className="admin-wide">Optionen: Name|Preis|Allergene (je Zeile)<textarea rows={5} required value={groupForm.choices} onChange={(event) => setGroupForm({ ...groupForm, choices: event.target.value })} /></label>
+            <fieldset className="admin-checklist admin-wide">
+              <legend>Gruppe an Kategorien binden</legend>
+              {categories.map((category) => (
+                <label key={category.id}>
+                  <input type="checkbox" checked={groupForm.category_ids.includes(category.id)} onChange={(event) => setGroupForm({ ...groupForm, category_ids: event.target.checked ? [...groupForm.category_ids, category.id] : groupForm.category_ids.filter((id) => id !== category.id) })} />
+                  {category.name}
+                </label>
+              ))}
+            </fieldset>
             <label className="admin-check admin-wide"><input type="checkbox" checked={groupForm.required} onChange={(event) => setGroupForm({ ...groupForm, required: event.target.checked, min: event.target.checked && groupForm.min === "0" ? "1" : groupForm.min })} /> Auswahl erforderlich</label>
             <label className="admin-check admin-wide"><input type="checkbox" checked={groupForm.is_sample} onChange={(event) => setGroupForm({ ...groupForm, is_sample: event.target.checked })} /> Als Entwurf markieren (Checkout bleibt gesperrt)</label>
             <button className="admin-primary-button admin-wide" type="submit">Optionsgruppe speichern</button>
           </form>
           <div className="admin-product-list">
-            {groups.map((group) => <div className="admin-group-row" key={group.id}><strong>{group.name}{group.is_sample ? " · ENTWURF" : ""}</strong><small>{group.is_required ? "Pflicht" : "Optional"} · min. {group.min_selections} / max. {group.max_selections}</small><p>{group.choices.map((choice) => `${choice.name} (+${money(choice.price_delta)})`).join(" · ")}</p><button className="admin-edit-button" type="button" onClick={() => editOptionGroup(group)}>{group.is_sample ? "Preise bearbeiten & freigeben" : "Optionen & Preise bearbeiten"}</button></div>)}
+            {groups.map((group) => (
+              <div className="admin-group-row" key={group.id}>
+                <strong>{group.name}{group.is_sample ? " · ENTWURF" : ""}</strong>
+                <small>
+                  {group.is_required || group.min_selections > 0 ? "Pflicht" : "Optional"} · min. {group.min_selections} / max. {group.max_selections}
+                  {group.category_ids.length > 0
+                    ? ` · ${group.category_ids.map((id) => categories.find((category) => category.id === id)?.name ?? `#${id}`).join(", ")}`
+                    : " · produktbezogen"}
+                </small>
+                <div className="admin-choice-list">
+                  {[...group.choices].sort((left, right) => left.sort_order - right.sort_order || left.id - right.id).map((choice, index) => {
+                    const edited = { ...choice, ...choiceEdits[choice.id] };
+                    return (
+                      <div className="admin-choice-row" key={choice.id}>
+                        <input aria-label={`${choice.name} Name`} value={edited.name} onChange={(event) => editChoice(choice, { name: event.target.value })} />
+                        <input aria-label={`${choice.name} Preis`} type="number" min="0" step="0.01" value={edited.price_delta} onChange={(event) => editChoice(choice, { price_delta: Number(event.target.value) })} />
+                        <input aria-label={`${choice.name} Allergene`} placeholder="Allergene (zu prüfen)" value={edited.allergens ?? ""} onChange={(event) => editChoice(choice, { allergens: event.target.value })} />
+                        <label className="admin-choice-active"><input type="checkbox" checked={edited.is_active} onChange={(event) => editChoice(choice, { is_active: event.target.checked })} /> Aktiv</label>
+                        <div className="admin-choice-actions">
+                          <button className="admin-edit-button" type="button" aria-label="Nach oben" disabled={index === 0} onClick={() => moveChoice(group, index, -1)}>↑</button>
+                          <button className="admin-edit-button" type="button" aria-label="Nach unten" disabled={index === group.choices.length - 1} onClick={() => moveChoice(group, index, 1)}>↓</button>
+                          <button className="admin-edit-button" type="button" onClick={() => saveChoice(choice)}>Speichern</button>
+                          <button className="admin-reject-button" type="button" onClick={() => deleteChoice(choice)}>Löschen</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <form className="admin-choice-add" onSubmit={(event) => { event.preventDefault(); void addChoice(group); }}>
+                  <input aria-label={`Neue Option für ${group.name}`} placeholder="Neue Zutat/Soße" value={newChoiceForms[group.id]?.name ?? ""} onChange={(event) => setNewChoiceForms((current) => ({ ...current, [group.id]: { ...(current[group.id] ?? { name: "", price_delta: "", allergens: "" }), name: event.target.value } }))} />
+                  <input aria-label={`Preis neue Option für ${group.name}`} type="number" min="0" step="0.01" placeholder="Preis €" value={newChoiceForms[group.id]?.price_delta ?? ""} onChange={(event) => setNewChoiceForms((current) => ({ ...current, [group.id]: { ...(current[group.id] ?? { name: "", price_delta: "", allergens: "" }), price_delta: event.target.value } }))} />
+                  <input aria-label={`Allergene neue Option für ${group.name}`} placeholder="Allergene" value={newChoiceForms[group.id]?.allergens ?? ""} onChange={(event) => setNewChoiceForms((current) => ({ ...current, [group.id]: { ...(current[group.id] ?? { name: "", price_delta: "", allergens: "" }), allergens: event.target.value } }))} />
+                  <button className="admin-secondary-button" type="submit">Hinzufügen</button>
+                </form>
+                <button className="admin-edit-button" type="button" onClick={() => editOptionGroup(group)}>Gruppe, Auswahlregeln & Kategorien bearbeiten</button>
+              </div>
+            ))}
           </div>
           <form className="admin-inline-form" onSubmit={async (event) => {
             event.preventDefault();
@@ -722,7 +946,7 @@ export default function AdminPage() {
             <div className="receipt-item" key={index}>
               <span>{item.quantity} × {item.product_name ?? `Produkt ${item.product_id}`}</span>
               <b>{money((item.unit_price - item.deposit_amount) * item.quantity)}</b>
-              {item.selected_options?.map((option, optionIndex) => <small key={optionIndex}>  · {option.group}: {option.name}</small>)}
+              {item.selected_options?.map((option, optionIndex) => <small key={optionIndex}>  · {option.group}: {option.name} (+{money(option.price_delta)})</small>)}
               {item.deposit_amount > 0 && <small>  · Pfand: {money(item.deposit_amount * item.quantity)}</small>}
               {item.vat_rate != null && <small>  · MwSt. {item.vat_rate}%</small>}
             </div>

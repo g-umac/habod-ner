@@ -29,6 +29,7 @@ from app.models import (
     OptionGroup,
     Order,
     OrderItem,
+    OrderItemOption,
     Product,
 )
 from app.schemas import (
@@ -41,6 +42,8 @@ from app.schemas import (
     OptionGroupCreate,
     OptionGroupRead,
     OptionGroupUpdate,
+    OptionChoiceCreate,
+    OptionChoiceUpdate,
     OrderCreate,
     OrderRead,
     OrderStatusUpdate,
@@ -58,7 +61,7 @@ MOLLIE_API_URL = "https://api.mollie.com/v2/payments"
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await init_db()
     await _seed_example_menu()
-    await _ensure_pizza_extra_toppings()
+    await _ensure_extra_ingredients()
     yield
 
 
@@ -202,71 +205,86 @@ async def _seed_example_menu() -> None:
         await session.commit()
 
 
-async def _ensure_pizza_extra_toppings() -> None:
+async def _ensure_extra_ingredients() -> None:
     async with AsyncSessionLocal() as session:
-        if await session.get(AppSetting, "pizza_extra_toppings_v1"):
+        if await session.get(AppSetting, "category_option_groups_v3"):
             return
 
-        category = await session.scalar(
-            select(Category).where(Category.name == "Pizza (Ø 32 cm)")
+        category_group_names = {
+            "Pizza (Ø 32 cm)": "Pizza Extras",
+            "Pasta": "Pasta Extras",
+            "Lahmacun": "Lahmacun Extras",
+            "Drehspieß": "Döner Extras",
+        }
+        categories = list(
+            (
+                await session.scalars(
+                    select(Category).where(Category.name.in_(category_group_names))
+                )
+            ).all()
         )
-        if category is None:
-            return
+        for category in categories:
+            name = category_group_names[category.name]
+            group = await session.scalar(
+                select(OptionGroup)
+                .where(OptionGroup.name == name)
+                .options(selectinload(OptionGroup.categories))
+            )
+            if group is None:
+                group = OptionGroup(
+                    name=name,
+                    is_required=False,
+                    is_sample=True,
+                    min_selections=0,
+                    max_selections=10,
+                    categories=[category],
+                    choices=[
+                        OptionChoice(
+                            name="Zutat (bitte bestätigen)",
+                            price_delta=0,
+                            is_active=False,
+                            allergens=None,
+                        )
+                    ],
+                )
+                session.add(group)
+                await session.flush()
+            elif category.id not in {bound_category.id for bound_category in group.categories}:
+                group.categories.append(category)
 
-        group = await session.scalar(
+        legacy_group = await session.scalar(
             select(OptionGroup)
             .where(OptionGroup.name == "Extra-Zutaten")
-            .options(selectinload(OptionGroup.choices))
+            .options(selectinload(OptionGroup.products))
         )
-        toppings = (
-            "Salami",
-            "Schinken",
-            "Peperoniwurst",
-            "Champignons",
-            "Zwiebeln",
-            "Paprika",
-            "Ananas",
-            "Spinat",
-            "Gorgonzola",
-            "Thunfisch",
-            "Oliven",
-            "Knoblauch",
-            "Sucuk",
-            "Peperoni",
-            "Weichkäse",
-            "Broccoli",
-            "Ei",
-            "Artischocken",
-            "Sardellen",
-            "Kapern",
-            "Drehspieß",
-            "Jalapeños",
-        )
-        if group is None:
-            group = OptionGroup(
-                name="Extra-Zutaten",
-                is_required=False,
-                is_sample=False,
-                min_selections=0,
-                max_selections=len(toppings),
-                choices=[
-                    OptionChoice(name=topping, price_delta=0.50)
-                    for topping in toppings
-                ],
-            )
-            session.add(group)
-            await session.flush()
+        if legacy_group is not None:
+            legacy_group.is_sample = True
+            for product in list(legacy_group.products):
+                legacy_group.products.remove(product)
 
-        pizza_products = await session.scalars(
-            select(Product)
-            .where(Product.category_id == category.id)
-            .options(selectinload(Product.option_groups))
+        sauce_group = await session.scalar(
+            select(OptionGroup)
+            .where(OptionGroup.name == "Sauce nach Wahl")
+            .options(selectinload(OptionGroup.categories), selectinload(OptionGroup.products))
         )
-        for product in pizza_products:
-            if all(existing_group.id != group.id for existing_group in product.option_groups):
-                product.option_groups.append(group)
+        sauce_category_names = ("Drehspieß", "Lahmacun", "Salate", "Falafel")
+        sauce_categories = list(
+            (
+                await session.scalars(
+                    select(Category).where(Category.name.in_(sauce_category_names))
+                )
+            ).all()
+        )
+        if sauce_group is not None:
+            for category in sauce_categories:
+                if category not in sauce_group.categories:
+                    sauce_group.categories.append(category)
+            category_ids = {category.id for category in sauce_categories}
+            for product in list(sauce_group.products):
+                if product.category_id in category_ids:
+                    sauce_group.products.remove(product)
 
-        session.add(AppSetting(key="pizza_extra_toppings_v1", value="true"))
+        session.add(AppSetting(key="category_option_groups_v3", value="true"))
         await session.commit()
 
 
@@ -275,9 +293,43 @@ def _load_products():
         select(Product)
         .options(
             selectinload(Product.option_groups).selectinload(OptionGroup.choices),
+            selectinload(Product.option_groups).selectinload(OptionGroup.categories),
+            selectinload(Product.category)
+            .selectinload(Category.option_groups)
+            .selectinload(OptionGroup.choices),
+            selectinload(Product.category)
+            .selectinload(Category.option_groups)
+            .selectinload(OptionGroup.categories),
+            selectinload(Product.excluded_option_groups),
         )
         .order_by(Product.number.asc(), Product.id.asc())
     )
+
+
+def _effective_option_groups(product: Product) -> list[OptionGroup]:
+    groups = {group.id: group for group in product.category.option_groups}
+    groups.update({group.id: group for group in product.option_groups})
+    excluded_ids = set(product.excluded_option_group_ids)
+    return [
+        group
+        for group in groups.values()
+        if group.id not in excluded_ids
+    ]
+
+
+def _product_read(product: Product) -> ProductRead:
+    product_read = ProductRead.model_validate(product)
+    effective_groups = []
+    for group in _effective_option_groups(product):
+        group_read = OptionGroupRead.model_validate(group)
+        group_read.choices = [
+            choice
+            for choice in sorted(group_read.choices, key=lambda item: (item.sort_order, item.id))
+            if choice.is_active
+        ]
+        effective_groups.append(group_read)
+    product_read.option_groups = effective_groups
+    return product_read
 
 
 def _load_orders():
@@ -328,7 +380,11 @@ async def admin_login(payload: AdminLoginRequest) -> dict:
 @app.get("/api/categories", response_model=list[CategoryRead])
 async def list_categories() -> list[Category]:
     async with AsyncSessionLocal() as session:
-        result = await session.execute(select(Category).order_by(Category.name.asc()))
+        result = await session.execute(
+            select(Category)
+            .options(selectinload(Category.option_groups))
+            .order_by(Category.name.asc())
+        )
         return list(result.scalars().all())
 
 
@@ -356,10 +412,16 @@ async def list_option_groups() -> list[OptionGroup]:
     async with AsyncSessionLocal() as session:
         result = await session.execute(
             select(OptionGroup)
-            .options(selectinload(OptionGroup.choices))
+            .options(
+                selectinload(OptionGroup.choices),
+                selectinload(OptionGroup.categories),
+            )
             .order_by(OptionGroup.name.asc())
         )
-        return list(result.scalars().unique().all())
+        groups = list(result.scalars().unique().all())
+        for group in groups:
+            group.choices.sort(key=lambda choice: (choice.sort_order, choice.id))
+        return groups
 
 
 @app.post(
@@ -368,34 +430,54 @@ async def list_option_groups() -> list[OptionGroup]:
     dependencies=[Depends(require_admin)],
 )
 async def create_option_group(payload: OptionGroupCreate) -> OptionGroup:
+    active_choice_count = sum(choice.is_active for choice in payload.choices)
+    if payload.is_required and payload.min_selections == 0:
+        payload.min_selections = 1
     if (
         payload.min_selections > payload.max_selections
-        or payload.min_selections > len(payload.choices)
+        or payload.min_selections > active_choice_count
     ):
         raise HTTPException(
             status_code=400,
             detail="Minimum cannot exceed the maximum or number of options",
         )
-    if payload.is_required and payload.min_selections == 0:
-        payload.min_selections = 1
-    group = OptionGroup(
-        name=payload.name.strip(),
-        is_required=payload.is_required,
-        is_sample=payload.is_sample,
-        min_selections=payload.min_selections,
-        max_selections=payload.max_selections,
-        choices=[
-            OptionChoice(name=choice.name.strip(), price_delta=choice.price_delta)
-            for choice in payload.choices
-        ],
-    )
     async with AsyncSessionLocal() as session:
+        categories = list(
+            (
+                await session.scalars(
+                    select(Category).where(Category.id.in_(payload.category_ids))
+                )
+            ).all()
+        )
+        if len(categories) != len(set(payload.category_ids)):
+            raise HTTPException(status_code=400, detail="Unknown category")
+        group = OptionGroup(
+            name=payload.name.strip(),
+            is_required=payload.is_required,
+            is_sample=payload.is_sample,
+            min_selections=payload.min_selections,
+            max_selections=payload.max_selections,
+            categories=categories,
+            choices=[
+                OptionChoice(
+                    name=choice.name.strip(),
+                    price_delta=choice.price_delta,
+                    is_active=choice.is_active,
+                    sort_order=choice.sort_order,
+                    allergens=choice.allergens,
+                )
+                for choice in payload.choices
+            ],
+        )
         session.add(group)
         await session.commit()
         result = await session.execute(
             select(OptionGroup)
             .where(OptionGroup.id == group.id)
-            .options(selectinload(OptionGroup.choices))
+            .options(
+                selectinload(OptionGroup.choices),
+                selectinload(OptionGroup.categories),
+            )
         )
         return result.scalar_one()
 
@@ -406,37 +488,177 @@ async def create_option_group(payload: OptionGroupCreate) -> OptionGroup:
     dependencies=[Depends(require_admin)],
 )
 async def update_option_group(group_id: int, payload: OptionGroupUpdate) -> OptionGroup:
+    active_choice_count = sum(choice.is_active for choice in payload.choices)
+    if payload.is_required and payload.min_selections == 0:
+        payload.min_selections = 1
     if (
         payload.min_selections > payload.max_selections
-        or payload.min_selections > len(payload.choices)
+        or payload.min_selections > active_choice_count
     ):
         raise HTTPException(
             status_code=400,
             detail="Minimum cannot exceed the maximum or number of options",
         )
-    if payload.is_required and payload.min_selections == 0:
-        payload.min_selections = 1
     async with AsyncSessionLocal() as session:
         group = await session.get(
-            OptionGroup, group_id, options=[selectinload(OptionGroup.choices)]
+            OptionGroup,
+            group_id,
+            options=[
+                selectinload(OptionGroup.choices),
+                selectinload(OptionGroup.categories),
+            ],
         )
         if group is None:
             raise HTTPException(status_code=404, detail="Option group not found")
+        categories = list(
+            (
+                await session.scalars(
+                    select(Category).where(Category.id.in_(payload.category_ids))
+                )
+            ).all()
+        )
+        if len(categories) != len(set(payload.category_ids)):
+            raise HTTPException(status_code=400, detail="Unknown category")
         group.name = payload.name.strip()
         group.is_required = payload.is_required
         group.is_sample = payload.is_sample
         group.min_selections = payload.min_selections
         group.max_selections = payload.max_selections
+        group.categories = categories
         group.choices.clear()
         group.choices.extend(
-            OptionChoice(name=choice.name.strip(), price_delta=choice.price_delta)
+            OptionChoice(
+                name=choice.name.strip(),
+                price_delta=choice.price_delta,
+                is_active=choice.is_active,
+                sort_order=choice.sort_order,
+                allergens=choice.allergens,
+            )
             for choice in payload.choices
         )
         await session.commit()
         result = await session.execute(
             select(OptionGroup)
             .where(OptionGroup.id == group_id)
-            .options(selectinload(OptionGroup.choices))
+            .options(
+                selectinload(OptionGroup.choices),
+                selectinload(OptionGroup.categories),
+            )
+        )
+        return result.scalar_one()
+
+
+@app.post(
+    "/api/admin/option-groups/{group_id}/choices",
+    response_model=OptionGroupRead,
+    dependencies=[Depends(require_admin)],
+)
+async def create_option_choice(
+    group_id: int, payload: OptionChoiceCreate
+) -> OptionGroup:
+    async with AsyncSessionLocal() as session:
+        group = await session.get(
+            OptionGroup, group_id, options=[selectinload(OptionGroup.choices)]
+        )
+        if group is None:
+            raise HTTPException(status_code=404, detail="Option group not found")
+        group.choices.append(
+            OptionChoice(
+                name=payload.name.strip(),
+                price_delta=payload.price_delta,
+                is_active=payload.is_active,
+                sort_order=payload.sort_order,
+                allergens=payload.allergens,
+            )
+        )
+        await session.commit()
+        result = await session.execute(
+            select(OptionGroup)
+            .where(OptionGroup.id == group_id)
+            .options(
+                selectinload(OptionGroup.choices),
+                selectinload(OptionGroup.categories),
+            )
+        )
+        return result.scalar_one()
+
+
+@app.patch(
+    "/api/admin/option-choices/{choice_id}",
+    response_model=OptionGroupRead,
+    dependencies=[Depends(require_admin)],
+)
+async def update_option_choice(
+    choice_id: int, payload: OptionChoiceUpdate
+) -> OptionGroup:
+    async with AsyncSessionLocal() as session:
+        choice = await session.get(
+            OptionChoice,
+            choice_id,
+            options=[
+                selectinload(OptionChoice.group).selectinload(OptionGroup.choices)
+            ],
+        )
+        if choice is None:
+            raise HTTPException(status_code=404, detail="Option not found")
+        values = payload.model_dump(exclude_unset=True)
+        if values.get("is_active") is False:
+            active_count = sum(
+                item.is_active and item.id != choice_id for item in choice.group.choices
+            )
+            if active_count < choice.group.min_selections:
+                raise HTTPException(
+                    status_code=400,
+                    detail="The option cannot be deactivated because the group's minimum selection would no longer be met.",
+                )
+        for field, value in values.items():
+            setattr(choice, field, value)
+        await session.commit()
+        result = await session.execute(
+            select(OptionGroup)
+            .where(OptionGroup.id == choice.group_id)
+            .options(
+                selectinload(OptionGroup.choices),
+                selectinload(OptionGroup.categories),
+            )
+        )
+        return result.scalar_one()
+
+
+@app.delete(
+    "/api/admin/option-choices/{choice_id}",
+    response_model=OptionGroupRead,
+    dependencies=[Depends(require_admin)],
+)
+async def delete_option_choice(choice_id: int) -> OptionGroup:
+    async with AsyncSessionLocal() as session:
+        choice = await session.get(
+            OptionChoice,
+            choice_id,
+            options=[
+                selectinload(OptionChoice.group).selectinload(OptionGroup.choices)
+            ],
+        )
+        if choice is None:
+            raise HTTPException(status_code=404, detail="Option not found")
+        group = choice.group
+        active_count = sum(
+            item.is_active and item.id != choice_id for item in group.choices
+        )
+        if active_count < group.min_selections:
+            raise HTTPException(
+                status_code=400,
+                detail="The option cannot be removed because the group's minimum selection would no longer be met.",
+            )
+        group.choices.remove(choice)
+        await session.commit()
+        result = await session.execute(
+            select(OptionGroup)
+            .where(OptionGroup.id == group.id)
+            .options(
+                selectinload(OptionGroup.choices),
+                selectinload(OptionGroup.categories),
+            )
         )
         return result.scalar_one()
 
@@ -456,7 +678,7 @@ async def list_products() -> list[ProductRead]:
             product_id: int(quantity or 0)
             for product_id, quantity in popularity_rows.all()
         }
-        product_reads = [ProductRead.model_validate(product) for product in products]
+        product_reads = [_product_read(product) for product in products]
         for product in product_reads:
             product.popularity_count = popularity.get(product.id, 0)
         return product_reads
@@ -467,7 +689,7 @@ async def list_products() -> list[ProductRead]:
     response_model=ProductRead,
     dependencies=[Depends(require_admin)],
 )
-async def create_product(payload: ProductCreate) -> Product:
+async def create_product(payload: ProductCreate) -> ProductRead:
     async with AsyncSessionLocal() as session:
         category = await session.get(Category, payload.category_id)
         if category is None:
@@ -481,12 +703,17 @@ async def create_product(payload: ProductCreate) -> Product:
         )
         if len(groups) != len(set(payload.option_group_ids)):
             raise HTTPException(status_code=400, detail="Unknown option group")
-        if category.name == "Pizza (Ø 32 cm)":
-            extra_toppings = await session.scalar(
-                select(OptionGroup).where(OptionGroup.name == "Extra-Zutaten")
-            )
-            if extra_toppings and all(group.id != extra_toppings.id for group in groups):
-                groups.append(extra_toppings)
+        excluded_groups = list(
+            (
+                await session.scalars(
+                    select(OptionGroup).where(
+                        OptionGroup.id.in_(payload.excluded_option_group_ids)
+                    )
+                )
+            ).all()
+        )
+        if len(excluded_groups) != len(set(payload.excluded_option_group_ids)):
+            raise HTTPException(status_code=400, detail="Unknown excluded option group")
         if payload.number is not None and await session.scalar(
             select(Product).where(Product.number == payload.number)
         ):
@@ -504,15 +731,14 @@ async def create_product(payload: ProductCreate) -> Product:
             additives=payload.additives,
             deposit_amount=payload.deposit_amount,
             option_groups=groups,
+            excluded_option_groups=excluded_groups,
         )
         session.add(product)
         await session.commit()
         result = await session.execute(
-            select(Product)
-            .where(Product.id == product.id)
-            .options(selectinload(Product.option_groups).selectinload(OptionGroup.choices))
+            _load_products().where(Product.id == product.id)
         )
-        return result.scalar_one()
+        return _product_read(result.scalar_one())
 
 
 @app.patch(
@@ -520,10 +746,15 @@ async def create_product(payload: ProductCreate) -> Product:
     response_model=ProductRead,
     dependencies=[Depends(require_admin)],
 )
-async def update_product(product_id: int, payload: ProductUpdate) -> Product:
+async def update_product(product_id: int, payload: ProductUpdate) -> ProductRead:
     async with AsyncSessionLocal() as session:
         product = await session.get(
-            Product, product_id, options=[selectinload(Product.option_groups)]
+            Product,
+            product_id,
+            options=[
+                selectinload(Product.option_groups),
+                selectinload(Product.excluded_option_groups),
+            ],
         )
         if product is None:
             raise HTTPException(status_code=404, detail="Product not found")
@@ -554,15 +785,28 @@ async def update_product(product_id: int, payload: ProductUpdate) -> Product:
                 raise HTTPException(status_code=400, detail="Unknown option group")
             product.option_groups = groups
             values.pop("option_group_ids")
+        if (
+            "excluded_option_group_ids" in values
+            and values["excluded_option_group_ids"] is not None
+        ):
+            excluded_ids = values.pop("excluded_option_group_ids")
+            excluded_groups = list(
+                (
+                    await session.scalars(
+                        select(OptionGroup).where(OptionGroup.id.in_(excluded_ids))
+                    )
+                ).all()
+            )
+            if len(excluded_groups) != len(set(excluded_ids)):
+                raise HTTPException(status_code=400, detail="Unknown excluded option group")
+            product.excluded_option_groups = excluded_groups
         for field, value in values.items():
             setattr(product, field, value)
         await session.commit()
         result = await session.execute(
-            select(Product)
-            .where(Product.id == product_id)
-            .options(selectinload(Product.option_groups).selectinload(OptionGroup.choices))
+            _load_products().where(Product.id == product_id)
         )
-        return result.scalar_one()
+        return _product_read(result.scalar_one())
 
 
 @app.patch(
@@ -572,7 +816,7 @@ async def update_product(product_id: int, payload: ProductUpdate) -> Product:
 )
 async def update_product_availability(
     product_id: int, payload: StockUpdate
-) -> Product:
+) -> ProductRead:
     async with AsyncSessionLocal() as session:
         product = await session.get(Product, product_id)
         if product is None:
@@ -580,11 +824,9 @@ async def update_product_availability(
         product.is_available = payload.is_available
         await session.commit()
         result = await session.execute(
-            select(Product)
-            .where(Product.id == product_id)
-            .options(selectinload(Product.option_groups).selectinload(OptionGroup.choices))
+            _load_products().where(Product.id == product_id)
         )
-        return result.scalar_one()
+        return _product_read(result.scalar_one())
 
 
 @app.get("/api/operating-status")
@@ -620,7 +862,17 @@ async def operating_status() -> dict:
             and product.vat_rate is not None
             and bool(product.allergens and product.allergens.strip())
             and bool(product.additives and product.additives.strip())
-            and all(not group.is_sample for group in product.option_groups)
+            and all(
+                not group.is_sample
+                and sum(choice.is_active for choice in group.choices)
+                >= max(group.min_selections, 1 if group.is_required else 0)
+                and all(
+                    not choice.is_active
+                    or bool(choice.allergens and choice.allergens.strip())
+                    for choice in group.choices
+                )
+                for group in _effective_option_groups(product)
+            )
             for product in products
         )
         legal_confirmed = os.getenv("LEGAL_CONTENT_CONFIRMED", "").lower() == "true"
@@ -762,7 +1014,8 @@ async def create_order(payload: OrderCreate) -> dict:
                     status_code=400,
                     detail=f"{product.name} is awaiting menu review.",
                 )
-            if any(group.is_sample for group in product.option_groups):
+            option_groups = _effective_option_groups(product)
+            if any(group.is_sample for group in option_groups):
                 raise HTTPException(
                     status_code=400,
                     detail="A selected option group is still a draft.",
@@ -784,13 +1037,14 @@ async def create_order(payload: OrderCreate) -> dict:
 
             valid_choices = {
                 choice.id: (group, choice)
-                for group in product.option_groups
+                for group in option_groups
                 for choice in group.choices
+                if choice.is_active
             }
             if any(choice_id not in valid_choices for choice_id in selected_ids):
                 raise HTTPException(status_code=400, detail="An option is not available for this product")
             selected = [valid_choices[choice_id] for choice_id in selected_ids]
-            for group in product.option_groups:
+            for group in option_groups:
                 chosen_count = sum(1 for selected_group, _ in selected if selected_group.id == group.id)
                 minimum = max(group.min_selections, 1 if group.is_required else 0)
                 if chosen_count < minimum or chosen_count > group.max_selections:
@@ -798,6 +1052,11 @@ async def create_order(payload: OrderCreate) -> dict:
                         status_code=400,
                         detail=f"Please choose {minimum}–{group.max_selections} option(s) for {group.name}",
                     )
+            if any(not choice.allergens or not choice.allergens.strip() for _, choice in selected):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Allergen information is missing for a selected option.",
+                )
             option_total = sum((Decimal(str(choice.price_delta)) for _, choice in selected), Decimal("0"))
             unit_price = Decimal(str(product.price)) + option_total + Decimal(str(product.deposit_amount))
             if Decimal(str(item.expected_unit_price)).quantize(Decimal("0.01")) != unit_price.quantize(Decimal("0.01")):
@@ -809,6 +1068,15 @@ async def create_order(payload: OrderCreate) -> dict:
             food_subtotal += (
                 Decimal(str(product.price)) + option_total
             ) * item.quantity
+            selected_option_snapshots = [
+                {
+                    "group": group.name,
+                    "name": choice.name,
+                    "price_delta": float(choice.price_delta),
+                    "allergens": choice.allergens,
+                }
+                for group, choice in selected
+            ]
             order_items.append(
                 OrderItem(
                     product_id=product.id,
@@ -820,12 +1088,14 @@ async def create_order(payload: OrderCreate) -> dict:
                     additives=product.additives,
                     quantity=item.quantity,
                     unit_price=unit_price,
-                    selected_options=[
-                        {
-                            "group": group.name,
-                            "name": choice.name,
-                            "price_delta": float(choice.price_delta),
-                        }
+                    selected_options=selected_option_snapshots,
+                    option_snapshots=[
+                        OrderItemOption(
+                            group_name=group.name,
+                            name=choice.name,
+                            price_delta=choice.price_delta,
+                            allergens=choice.allergens,
+                        )
                         for group, choice in selected
                     ],
                 )
@@ -960,10 +1230,13 @@ async def update_order(order_id: int, payload: OrderStatusUpdate) -> Order:
     response_model=list[ProductRead],
     dependencies=[Depends(require_admin)],
 )
-async def admin_list_products() -> list[Product]:
+async def admin_list_products() -> list[ProductRead]:
     async with AsyncSessionLocal() as session:
         result = await session.execute(_load_products())
-        return list(result.scalars().unique().all())
+        return [
+            _product_read(product)
+            for product in result.scalars().unique().all()
+        ]
 
 
 @app.get(

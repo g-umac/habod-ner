@@ -20,6 +20,7 @@ type OptionChoice = {
   id: number;
   name: string;
   price_delta: number;
+  allergens: string | null;
 };
 
 type OptionGroup = {
@@ -213,6 +214,7 @@ export default function OrderMenu() {
     line.product.vat_rate !== null &&
     Boolean(line.product.allergens?.trim()) &&
     Boolean(line.product.additives?.trim()) &&
+    line.choices.every((choice) => Boolean(choice.allergens?.trim())) &&
     line.product.option_groups.every((group) => !group.is_sample),
   );
 
@@ -345,7 +347,7 @@ export default function OrderMenu() {
                 <span className="product-nr">Nr. {line.product.number ?? "—"}</span>
                 <h4>{line.product.name}</h4>
                 {line.choices.length > 0 && (
-                  <p>{line.choices.map((choice) => choice.name).join(", ")}</p>
+                  <p>{line.choices.map((choice) => `${choice.name} (+${money(choice.price_delta)})`).join(", ")}</p>
                 )}
                 <strong>{money((unitPrice(line.product, line.choices) - line.product.deposit_amount) * line.quantity)}</strong>
                 {line.product.deposit_amount > 0 && (
@@ -644,12 +646,12 @@ export default function OrderMenu() {
             <h2 id="options-title">{selectedProduct.name}</h2>
             <p className="dialog-description">Wähle deine gewünschten Optionen.</p>
             {[...selectedProduct.option_groups]
-              .sort((left, right) => Number(left.name === "Extra-Zutaten") - Number(right.name === "Extra-Zutaten"))
+              .sort((left, right) => Number(left.name.endsWith("Extras")) - Number(right.name.endsWith("Extras")))
               .map((group) => (
-              <fieldset className={`option-fieldset ${group.name === "Extra-Zutaten" ? "extra-toppings-fieldset" : ""}`} key={group.id}>
-                <legend>{group.name}<span>{group.is_required ? "Pflicht" : "Optional"}</span></legend>
-                {group.name === "Extra-Zutaten" && (
-                  <p className="extra-toppings-prompt">Möchtest du noch etwas extra? Jede Zutat kostet 0,50 €.</p>
+              <fieldset className={`option-fieldset ${group.name.endsWith("Extras") ? "extra-toppings-fieldset" : ""}`} key={group.id}>
+                <legend>{group.name}<span>{group.is_required || group.min_selections > 0 ? "Pflicht" : "Optional"}</span></legend>
+                {group.name.endsWith("Extras") && (
+                  <p className="extra-toppings-prompt">Möchtest du noch etwas extra? Der jeweilige Aufpreis wird angezeigt.</p>
                 )}
                 {group.choices.map((choice) => {
                   const checked = (optionSelection[group.id] ?? []).includes(choice.id);
@@ -663,6 +665,7 @@ export default function OrderMenu() {
                       />
                       <span>{choice.name}</span>
                       <small>{choice.price_delta ? `+ ${money(choice.price_delta)}` : "inklusive"}</small>
+                      {choice.allergens && <small>Allergene: {choice.allergens}</small>}
                     </label>
                   );
                 })}

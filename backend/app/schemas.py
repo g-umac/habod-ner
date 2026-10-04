@@ -40,6 +40,7 @@ class ProductBase(BaseModel):
 
 class ProductCreate(ProductBase):
     option_group_ids: list[int] = Field(default_factory=list)
+    excluded_option_group_ids: list[int] = Field(default_factory=list)
 
 
 class ProductUpdate(BaseModel):
@@ -57,6 +58,7 @@ class ProductUpdate(BaseModel):
     additives: str | None = None
     deposit_amount: float | None = Field(default=None, ge=0)
     option_group_ids: list[int] | None = None
+    excluded_option_group_ids: list[int] | None = None
 
 
 class OptionChoiceRead(BaseModel):
@@ -65,6 +67,9 @@ class OptionChoiceRead(BaseModel):
     id: int
     name: str
     price_delta: float
+    is_active: bool
+    sort_order: int
+    allergens: str | None = None
 
 
 class OptionGroupRead(BaseModel):
@@ -76,6 +81,7 @@ class OptionGroupRead(BaseModel):
     is_sample: bool
     min_selections: int
     max_selections: int
+    category_ids: list[int] = Field(default_factory=list)
     choices: list[OptionChoiceRead]
 
 
@@ -86,11 +92,23 @@ class ProductRead(ProductBase):
     popularity_count: int = 0
     created_at: datetime
     option_groups: list[OptionGroupRead] = Field(default_factory=list)
+    excluded_option_group_ids: list[int] = Field(default_factory=list)
 
 
 class OptionChoiceCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     price_delta: float = Field(default=0, ge=0)
+    is_active: bool = True
+    sort_order: int = Field(default=0, ge=0)
+    allergens: str | None = Field(default=None, max_length=500)
+
+
+class OptionChoiceUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    price_delta: float | None = Field(default=None, ge=0)
+    is_active: bool | None = None
+    sort_order: int | None = Field(default=None, ge=0)
+    allergens: str | None = Field(default=None, max_length=500)
 
 
 class OptionGroupCreate(BaseModel):
@@ -99,6 +117,7 @@ class OptionGroupCreate(BaseModel):
     is_sample: bool = True
     min_selections: int = Field(default=0, ge=0)
     max_selections: int = Field(default=1, ge=1)
+    category_ids: list[int] = Field(default_factory=list)
     choices: list[OptionChoiceCreate] = Field(min_length=1)
 
 
@@ -108,6 +127,7 @@ class OptionGroupUpdate(BaseModel):
     is_sample: bool = True
     min_selections: int = Field(ge=0)
     max_selections: int = Field(ge=1)
+    category_ids: list[int] = Field(default_factory=list)
     choices: list[OptionChoiceCreate] = Field(min_length=1)
 
 
@@ -173,7 +193,15 @@ class OrderRead(OrderBase):
 
 
 class OrderStatusUpdate(BaseModel):
-    status: Literal["accepted", "rejected", "preparing", "ready", "completed"]
+    status: Literal[
+        "pending",
+        "awaiting_payment",
+        "accepted",
+        "rejected",
+        "preparing",
+        "ready",
+        "completed",
+    ]
     prep_minutes: int | None = Field(default=None, ge=1, le=240)
 
 
