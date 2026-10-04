@@ -39,3 +39,13 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# local test database (backend/scripts/make_test_db.py)
+backend/test.db
+
+# python
+__pycache__/
+*.pyc
+
+# local SQLite database (seeded on first startup)
+backend/habodoner.db
