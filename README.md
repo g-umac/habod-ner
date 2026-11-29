@@ -40,3 +40,4 @@ Benötigt Node.js 20 oder neuer.
 
 Schriftarten (Anton, Rubik) werden lokal über `@fontsource` ausgeliefert – keine Verbindung zu Google Fonts (DSGVO-freundlich).
 # habod-ner
+# habod-ner
