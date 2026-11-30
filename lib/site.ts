@@ -5,10 +5,11 @@ export const SITE = {
   whatsappDisplay: "+49 151 41508371",
   whatsappNumber: "4915141508371",
   whatsappText: "Hallo HABO, ich möchte bestellen: ",
-  mapsUrl: "https://www.google.com/maps/search/?api=1&query=Bachgasse+75+69502+Hemsbach",
+  mapsUrl:
+    "https://www.google.com/maps/search/?api=1&query=Bachgasse+75+69502+Hemsbach",
 };
 
-export const whatsappUrl = `https://wa.me/${SITE.whatsappNumber}?text=${encodeURIComponent(SITE.whatsappText)}`;
+export const whatsappUrl = "https://wa.me/c/4915141508371";
 
 /** Öffnungszeiten – Uhrzeiten bitte bestätigen. Dienstag ist Ruhetag. */
 export const HOURS: { day: string; time: string; closed?: boolean }[] = [
